@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -81,6 +82,9 @@ func TestQueryReadOnlySQLNormalizesValuesAndEmptyResults(t *testing.T) {
 }
 
 func TestQueryReadOnlySQLOpensPathWithURICharacters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("? and # are not valid Windows filename characters")
+	}
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "archive?tenant=one#fragment.db")
 	st, err := store.Open(ctx, dbPath)

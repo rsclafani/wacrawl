@@ -30,7 +30,7 @@ func TestEncryptedBackupPushPull(t *testing.T) {
 			{SourcePK: 1, ChatJID: "chat@g.us", ChatName: "Launch Group", MessageID: "a", SenderJID: "alice@s.whatsapp.net", SenderName: "Alice", Timestamp: now, Text: "secret launch text", RawType: 0, MessageType: "text"},
 		},
 	}
-	mediaPath := filepath.Join(filepath.Dir(source.Path()), "media", "photo.jpg ")
+	mediaPath := filepath.Join(filepath.Dir(source.Path()), "media", "photo.jpg")
 	if err := os.MkdirAll(filepath.Dir(mediaPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestEncryptedBackupPushPull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(manifestBody), "photo.jpg ") || strings.Contains(string(manifestBody), "private media bytes") {
+	if strings.Contains(string(manifestBody), "photo.jpg") || strings.Contains(string(manifestBody), "private media bytes") {
 		t.Fatalf("backup manifest exposes media details: %s", manifestBody)
 	}
 
@@ -114,7 +114,7 @@ func TestEncryptedBackupPushPull(t *testing.T) {
 	if len(results) != 1 || results[0].Text != "secret launch text" {
 		t.Fatalf("restore search mismatch: %+v", results)
 	}
-	wantRestoredMedia := filepath.Join(filepath.Dir(restored.Path()), "media", "photo.jpg ")
+	wantRestoredMedia := filepath.Join(filepath.Dir(restored.Path()), "media", "photo.jpg")
 	if results[0].MediaPath != wantRestoredMedia {
 		t.Fatalf("restored media path = %q, want %q", results[0].MediaPath, wantRestoredMedia)
 	}
@@ -135,10 +135,10 @@ func TestEncryptedBackupPushPull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(noMediaResults) != 1 || noMediaResults[0].MediaPath != "media/photo.jpg " {
+	if len(noMediaResults) != 1 || noMediaResults[0].MediaPath != "media/photo.jpg" {
 		t.Fatalf("no-media restore should keep logical media path, got %+v", noMediaResults)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(noMediaRestored.Path()), "media", "photo.jpg ")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(filepath.Dir(noMediaRestored.Path()), "media", "photo.jpg")); !os.IsNotExist(err) {
 		t.Fatalf("no-media restore should not create local media file, stat err=%v", err)
 	}
 

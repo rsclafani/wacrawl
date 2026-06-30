@@ -2,6 +2,7 @@ package sqlitedsn
 
 import (
 	"net/url"
+	"path/filepath"
 )
 
 type Param struct {
@@ -14,7 +15,13 @@ func P(key, value string) Param {
 }
 
 func File(path string, params ...Param) string {
-	u := url.URL{Scheme: "file", Path: path}
+	// Convert Windows absolute paths (C:\...) to a valid SQLite file URI path (/C:/...).
+	// filepath.ToSlash is a no-op on non-Windows platforms.
+	uriPath := filepath.ToSlash(path)
+	if len(uriPath) >= 2 && uriPath[1] == ':' {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath}
 	query := url.Values{}
 	for _, param := range params {
 		query.Add(param.Key, param.Value)

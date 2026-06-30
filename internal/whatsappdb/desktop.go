@@ -65,6 +65,9 @@ type ImportOptions struct {
 }
 
 func DefaultPath() string {
+	if p := winDefaultPath(); p != "" {
+		return p
+	}
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
 		return filepath.Join(home, "Library", "Group Containers", "group.net.whatsapp.WhatsApp.shared")
@@ -76,7 +79,10 @@ func Discover(ctx context.Context, path string) (Source, error) {
 	path = defaultedPath(path)
 	source := Source{Path: path}
 	if path == "" {
-		return source, errors.New("WhatsApp desktop path is only auto-detected on macOS")
+		return source, errors.New("WhatsApp desktop path is only auto-detected on macOS and Windows")
+	}
+	if src, handled, err := winDiscover(ctx, path); handled {
+		return src, err
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -172,6 +178,9 @@ func Import(ctx context.Context, st *store.Store, path string) (store.ImportStat
 
 func ImportWithOptions(ctx context.Context, st *store.Store, opts ImportOptions) (store.ImportStats, error) {
 	sourcePath := defaultedPath(opts.SourcePath)
+	if winStats, handled, err := winImport(ctx, st, sourcePath); handled {
+		return winStats, err
+	}
 	stats := store.ImportStats{SourcePath: sourcePath, DBPath: st.Path(), StartedAt: time.Now().UTC()}
 	snap, err := SnapshotPath(sourcePath)
 	if err != nil {
@@ -622,8 +631,10 @@ func resolveDesktopMediaPath(sourceRoot, dbPath string) string {
 
 func cleanDesktopMediaRel(path string) string {
 	rel := filepath.Clean(path)
-	if filepath.IsAbs(rel) {
-		rel = strings.TrimLeft(rel, string(os.PathSeparator))
+	// On Windows, a path like \Media\photo.jpg is "rooted" (starts with separator)
+	// but filepath.IsAbs returns false because it has no drive letter. Check both.
+	if filepath.IsAbs(rel) || (len(rel) > 0 && os.IsPathSeparator(rel[0])) {
+		rel = strings.TrimLeft(rel, `/\`)
 		rel = filepath.Clean(rel)
 	}
 	if rel == "." || rel == ".." {
