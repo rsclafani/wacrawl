@@ -4,8 +4,11 @@ go 1.26.4
 
 require (
 	filippo.io/age v1.3.1
+	github.com/syndtr/goleveldb v1.0.0
 	modernc.org/sqlite v1.52.0
 )
+
+require github.com/golang/snappy v0.0.0-20180518054509-2e65f85255db // indirect
 
 require (
 	filippo.io/hpke v0.4.0 // indirect
@@ -16,8 +19,8 @@ require (
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/openclaw/crawlkit v0.13.0
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	golang.org/x/crypto v0.53.0 // indirect
-	golang.org/x/sys v0.46.0 // indirect
+	golang.org/x/crypto v0.53.0
+	golang.org/x/sys v0.46.0
 	modernc.org/libc v1.73.4 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect

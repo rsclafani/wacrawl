@@ -120,7 +120,7 @@ func winDiscover(ctx context.Context, path string) (Source, bool, error) {
 		"windows WebView2 AES-OFB-128 per-page encrypted databases",
 		"tables: message(id,chatId,timestamp,text), UserStatuses(Jid,PushName,ContactName,DbLid)",
 		"chatId uses @lid for DMs, @g.us for groups; timestamps are Unix seconds as TEXT",
-		"sent/received direction not available in Windows schema",
+		"sent/received direction recovered from WebView2 IndexedDB (message rowId -> fromMe)",
 	)
 	return source, true, nil
 }
@@ -244,7 +244,10 @@ func winExtract(ctx context.Context, localStatePath string) (Data, error) {
 	if err != nil {
 		return Data{}, fmt.Errorf("open genericStorage.db: %w", err)
 	}
-	messages, chats, err := winReadMessages(ctx, gsDB, lidToName)
+	// Recover sent/received direction from the WebView2 IndexedDB (best-effort;
+	// an empty map just leaves every message as received, the prior behavior).
+	directions := loadWinDirectionMap(ctx, localStatePath)
+	messages, chats, err := winReadMessages(ctx, gsDB, lidToName, directions)
 	closeGS()
 	if err != nil {
 		return Data{}, fmt.Errorf("read messages: %w", err)
@@ -602,7 +605,9 @@ func winReadContacts(ctx context.Context, db *sql.DB) ([]store.Contact, map[stri
 }
 
 // winReadMessages reads messages from genericStorage.db and derives chat metadata.
-func winReadMessages(ctx context.Context, db *sql.DB, lidToName map[string]string) ([]store.Message, []store.Chat, error) {
+// directions maps a message rowId (== genericStorage.message.id) to fromMe; it is
+// used to set sent/received direction, which the Windows SQLite cache omits.
+func winReadMessages(ctx context.Context, db *sql.DB, lidToName map[string]string, directions map[int64]bool) ([]store.Message, []store.Chat, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT rowid, coalesce(id,''), coalesce(chatId,''), coalesce(timestamp,'0'), coalesce(text,'')
 		FROM message
@@ -639,6 +644,16 @@ func winReadMessages(ctx context.Context, db *sql.DB, lidToName map[string]strin
 			Timestamp:   ts,
 			Text:        text,
 			MessageType: "text",
+		}
+		// The message id column equals the IndexedDB rowId; use it to recover
+		// sent/received direction that genericStorage.db does not store.
+		if len(directions) > 0 {
+			if rid, perr := strconv.ParseInt(msgID, 10, 64); perr == nil {
+				if fromMe, found := directions[rid]; found {
+					m.FromMe = fromMe
+					m.SenderJID, m.SenderName = sender(fromMe, chatID, "", "", "", "", "", "", lidToName)
+				}
+			}
 		}
 
 		if ch, ok := chatMap[chatID]; !ok {
