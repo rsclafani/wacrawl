@@ -159,6 +159,28 @@ func TestStanzaIDRoundTrips(t *testing.T) {
 		t.Fatalf("stanza_id = %q, want empty when none was recovered", got[1].StanzaID)
 	}
 
+	// "Absent" must have exactly one spelling on disk. A message imported
+	// without a recovered stanza id has to store NULL, not "", so that it is
+	// indistinguishable from a row migrated from before the column existed and
+	// `stanza_id is null` gives a consistent answer either way.
+	var stored sql.NullString
+	if err := st.DB().QueryRowContext(ctx,
+		"select stanza_id from messages where source_pk = 2").Scan(&stored); err != nil {
+		t.Fatalf("read raw stanza_id: %v", err)
+	}
+	if stored.Valid {
+		t.Fatalf("stanza_id stored as %q, want SQL NULL when none was recovered", stored.String)
+	}
+
+	var nulls int
+	if err := st.DB().QueryRowContext(ctx,
+		"select count(*) from messages where stanza_id is null").Scan(&nulls); err != nil {
+		t.Fatalf("count null stanza_id: %v", err)
+	}
+	if nulls != 1 {
+		t.Fatalf("got %d rows with a null stanza_id, want exactly 1", nulls)
+	}
+
 	// The search path builds its column list separately; it must stay aligned.
 	found, err := st.Search(ctx, MessageFilter{Query: "group", Limit: 10})
 	if err != nil {

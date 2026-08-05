@@ -28,25 +28,41 @@ func int32Val(b []byte, v int64) []byte {
 	return uvarint(b, zz)
 }
 
+// msgRecord describes a synthetic WhatsApp message record.
+type msgRecord struct {
+	id      string
+	rowID   int64
+	pad     bool   // emit V8 kPadding before the rowId key
+	msgType string // "type" property, e.g. "chat" or "e2e_notification"; omitted when empty
+	from    string // omitted when empty
+}
+
 // buildMessageValue builds a minimal Blink/V8 message record value in the same
-// property order the real WhatsApp Web model uses: id, internalId, rowId, from,
-// then "to", which is a nested object and therefore the point at which the
-// scalar walker stops. Properties after "to" are unreachable by design; the
+// property order the real WhatsApp Web model uses: id, internalId, rowId, type,
+// from, then "to", which is a nested object and therefore the point at which
+// the scalar walker stops. Properties after "to" are unreachable by design; the
 // trailing "author" here exists to prove the walker does not read past "to".
-func buildMessageValue(id string, rowID int64, padBeforeRowKey bool, from string) []byte {
+func buildMessageValue(r msgRecord) []byte {
+	props := 4                    // id, internalId, rowId, to
 	v := []byte{0xff, 0x0f, 0x6f} // version 15 + BeginJSObject
 	v = oneByteStr(v, "id")
-	v = oneByteStr(v, id)
+	v = oneByteStr(v, r.id)
 	v = oneByteStr(v, "internalId")
 	v = oneByteStr(v, "abc_1")
-	if padBeforeRowKey {
+	if r.pad {
 		v = append(v, 0x00, 0x00) // kPadding filler
 	}
 	v = oneByteStr(v, "rowId")
-	v = int32Val(v, rowID)
-	if from != "" {
+	v = int32Val(v, r.rowID)
+	if r.msgType != "" {
+		v = oneByteStr(v, "type")
+		v = oneByteStr(v, r.msgType)
+		props++
+	}
+	if r.from != "" {
 		v = oneByteStr(v, "from")
-		v = oneByteStr(v, from)
+		v = oneByteStr(v, r.from)
+		props++
 	}
 	// "to": a nested Wid object, the first composite value in a real record.
 	v = oneByteStr(v, "to")
@@ -62,31 +78,52 @@ func buildMessageValue(id string, rowID int64, padBeforeRowKey bool, from string
 	v = oneByteStr(v, "lid")
 	v = append(v, 0x7b)
 	v = uvarint(v, 1)
+	props++             // author
 	v = append(v, 0x7b) // EndJSObject (record)
-	v = uvarint(v, 6)   // property count
+	v = uvarint(v, uint64(props))
 	return v
 }
 
 func TestV8MessageFields(t *testing.T) {
 	cases := []struct {
 		name     string
-		id       string
-		rowID    int64
-		pad      bool
-		from     string
+		rec      msgRecord
 		wantOK   bool
 		wantFrom string
 	}{
-		{"dm-sent", "true_100000000000001@lid_3EB0AA00000000000000", 999990778, false, "10000000001@c.us", true, "10000000001@c.us"},
-		{"dm-received", "false_100000000000002@lid_3B1AF900000000000000", 1000000123, false, "100000000000002@lid", true, "100000000000002@lid"},
-		{"padded", "true_100000000000003@lid_3EB0CC00000000000000", 999986990, true, "10000000001@c.us", true, "10000000001@c.us"},
-		{"group-received", "false_1000000000-1000000000@g.us_3EB0DD00000000000000_100000000000004@lid", 1000000200, false, "1000000000-1000000000@g.us", true, "1000000000-1000000000@g.us"},
-		{"no-from-property", "true_100000000000005@lid_3EB0EE00000000000000", 1000000201, false, "", true, ""},
-		{"not-a-message", "hello world", 42, false, "", false, ""},
+		{
+			name:   "dm-sent",
+			rec:    msgRecord{id: "true_100000000000001@lid_3EB0AA00000000000000", rowID: 999990778, msgType: "chat", from: "10000000001@c.us"},
+			wantOK: true, wantFrom: "10000000001@c.us",
+		},
+		{
+			name:   "dm-received",
+			rec:    msgRecord{id: "false_100000000000002@lid_3B1AF900000000000000", rowID: 1000000123, msgType: "chat", from: "100000000000002@lid"},
+			wantOK: true, wantFrom: "100000000000002@lid",
+		},
+		{
+			name:   "padded",
+			rec:    msgRecord{id: "true_100000000000003@lid_3EB0CC00000000000000", rowID: 999986990, pad: true, msgType: "chat", from: "10000000001@c.us"},
+			wantOK: true, wantFrom: "10000000001@c.us",
+		},
+		{
+			name:   "group-received",
+			rec:    msgRecord{id: "false_1000000000-1000000000@g.us_3EB0DD00000000000000_100000000000004@lid", rowID: 1000000200, msgType: "chat", from: "1000000000-1000000000@g.us"},
+			wantOK: true, wantFrom: "1000000000-1000000000@g.us",
+		},
+		{
+			name:   "no-from-property",
+			rec:    msgRecord{id: "true_100000000000005@lid_3EB0EE00000000000000", rowID: 1000000201, msgType: "chat"},
+			wantOK: true,
+		},
+		{
+			name: "not-a-message",
+			rec:  msgRecord{id: "hello world", rowID: 42},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := buildMessageValue(tc.id, tc.rowID, tc.pad, tc.from)
+			raw := buildMessageValue(tc.rec)
 			msg, ok := v8MessageFields(raw)
 			if ok != tc.wantOK {
 				t.Fatalf("ok = %v, want %v (msg=%+v)", ok, tc.wantOK, msg)
@@ -94,8 +131,8 @@ func TestV8MessageFields(t *testing.T) {
 			if !tc.wantOK {
 				return
 			}
-			if msg.ID != tc.id || msg.RowID != tc.rowID {
-				t.Fatalf("got id=%q row=%d, want id=%q row=%d", msg.ID, msg.RowID, tc.id, tc.rowID)
+			if msg.ID != tc.rec.id || msg.RowID != tc.rec.rowID {
+				t.Fatalf("got id=%q row=%d, want id=%q row=%d", msg.ID, msg.RowID, tc.rec.id, tc.rec.rowID)
 			}
 			if msg.From != tc.wantFrom {
 				t.Fatalf("from = %q, want %q", msg.From, tc.wantFrom)
@@ -116,15 +153,15 @@ func TestFoldAttrRecordsAttribution(t *testing.T) {
 	indexKey := []byte{0x00, 0x03, 0x08, 0x02} // index entry, not data
 
 	attrs := map[int64]winMsgAttr{}
-	foldAttr(dataKey, buildMessageValue(
-		"false_"+groupJID+"_3EB0DD00000000000000_"+memberJID, 500, false, groupJID), attrs)
-	foldAttr(dataKey, buildMessageValue(
-		"true_"+groupJID+"_3EB0EE00000000000000_"+selfJID, 501, false, selfJID), attrs)
-	foldAttr(dataKey, buildMessageValue(
-		"false_100000000000002@lid_3B1AF900000000000000", 502, false, "10000000002@c.us"), attrs)
+	foldAttr(dataKey, buildMessageValue(msgRecord{
+		id: "false_" + groupJID + "_3EB0DD00000000000000_" + memberJID, rowID: 500, msgType: "chat", from: groupJID}), attrs)
+	foldAttr(dataKey, buildMessageValue(msgRecord{
+		id: "true_" + groupJID + "_3EB0EE00000000000000_" + selfJID, rowID: 501, msgType: "chat", from: selfJID}), attrs)
+	foldAttr(dataKey, buildMessageValue(msgRecord{
+		id: "false_100000000000002@lid_3B1AF900000000000000", rowID: 502, msgType: "chat", from: "10000000002@c.us"}), attrs)
 	// An index entry must be ignored even though its value parses.
-	foldAttr(indexKey, buildMessageValue(
-		"false_100000000000009@lid_3B1AFA00000000000000", 999, false, "10000000009@c.us"), attrs)
+	foldAttr(indexKey, buildMessageValue(msgRecord{
+		id: "false_100000000000009@lid_3B1AFA00000000000000", rowID: 999, msgType: "chat", from: "10000000009@c.us"}), attrs)
 
 	if _, found := attrs[999]; found {
 		t.Fatalf("index entry (index_id != 1) must not be folded in")

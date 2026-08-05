@@ -327,7 +327,7 @@ func (s *Store) ReplaceAll(ctx context.Context, stats ImportStats, contacts []Co
 			ChatJid:     m.ChatJID,
 			ChatName:    nullString(m.ChatName),
 			MsgID:       m.MessageID,
-			StanzaID:    nullString(m.StanzaID),
+			StanzaID:    nullStringOrNil(m.StanzaID),
 			SenderJid:   nullString(m.SenderJID),
 			SenderName:  nullString(m.SenderName),
 			Ts:          unix(m.Timestamp),
@@ -610,6 +610,18 @@ func invalidUnixPredicate(column string) string {
 }
 
 func nullString(v string) sql.NullString {
+	return sql.NullString{String: v, Valid: true}
+}
+
+// nullStringOrNil writes SQL NULL for an empty value, where nullString would
+// write an empty string. Used for stanza_id so "absent" has exactly one
+// spelling: a row migrated from before the column existed and a row imported
+// without a recovered stanza id both read back as NULL, and `stanza_id is null`
+// means the same thing regardless of when the row was written.
+func nullStringOrNil(v string) sql.NullString {
+	if v == "" {
+		return sql.NullString{}
+	}
 	return sql.NullString{String: v, Valid: true}
 }
 

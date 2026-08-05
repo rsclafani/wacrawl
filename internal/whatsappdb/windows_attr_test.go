@@ -232,6 +232,47 @@ func TestWinSender(t *testing.T) {
 	}
 }
 
+// TestE2ENotificationRecordRecoversNoSpeaker pins the real shape of the records
+// that genuinely lack a 4th segment. Observed against a live IndexedDB store:
+// every group record without a participant segment was type=e2e_notification, a
+// protocol control record rather than something a member said. Such a record
+// must yield no speaker — never a sentinel, never the group — and must still
+// give up its direction and stanza id.
+func TestE2ENotificationRecordRecoversNoSpeaker(t *testing.T) {
+	const stanza = "3EB0FF00000000000000"
+	dataKey := []byte{0x00, 0x03, 0x08, 0x01} // db=3, store=8, index=1
+
+	attrs := map[int64]winMsgAttr{}
+	foldAttr(dataKey, buildMessageValue(msgRecord{
+		id:      "false_" + testGroupJID + "_" + stanza,
+		rowID:   600,
+		msgType: "e2e_notification",
+		// `from` on a received group record is the group itself.
+		from: testGroupJID,
+	}), attrs)
+
+	attr, found := attrs[600]
+	if !found {
+		t.Fatal("e2e_notification record was not folded in at all")
+	}
+	if attr.SenderJID != "" {
+		t.Fatalf("sender = %q, want empty: this record names no speaker", attr.SenderJID)
+	}
+	if attr.StanzaID != stanza {
+		t.Fatalf("stanza = %q, want %q", attr.StanzaID, stanza)
+	}
+	if attr.FromMe {
+		t.Fatal("fromMe = true, want false")
+	}
+
+	// Downstream, this must degrade to the pre-existing behaviour rather than
+	// blanking sender_jid or writing the missing segment through as a value.
+	jid, name := winSender(attr, testGroupJID, map[string]string{testGroupJID: "Group Name"})
+	if jid != testGroupJID || name != "Group Name" {
+		t.Fatalf("winSender = (%q, %q), want the previous chat-level fallback", jid, name)
+	}
+}
+
 // TestWinSenderNeverAttributesGroupMessageToTheGroup pins the actual bug: a
 // received group message must not end up with sender_jid == chat_jid once a
 // speaker has been recovered.
