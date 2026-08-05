@@ -244,10 +244,11 @@ func winExtract(ctx context.Context, localStatePath string) (Data, error) {
 	if err != nil {
 		return Data{}, fmt.Errorf("open genericStorage.db: %w", err)
 	}
-	// Recover sent/received direction from the WebView2 IndexedDB (best-effort;
-	// an empty map just leaves every message as received, the prior behavior).
-	directions := loadWinDirectionMap(ctx, localStatePath)
-	messages, chats, err := winReadMessages(ctx, gsDB, lidToName, directions)
+	// Recover direction, sender and stanza id from the WebView2 IndexedDB
+	// (best-effort; an empty map just leaves every message as received with no
+	// recovered sender, the prior behavior).
+	attrs := loadWinAttrMap(ctx, localStatePath)
+	messages, chats, err := winReadMessages(ctx, gsDB, lidToName, attrs)
 	closeGS()
 	if err != nil {
 		return Data{}, fmt.Errorf("read messages: %w", err)
@@ -595,6 +596,17 @@ func winReadContacts(ctx context.Context, db *sql.DB) ([]store.Contact, map[stri
 				lidToName[lid] = name
 			}
 		}
+		// Senders recovered from the IndexedDB are not always in @lid form —
+		// the web client's message model uses @c.us for phone-number JIDs — so
+		// key the same name by every spelling of this contact, or an @c.us
+		// sender resolves to a bare phone number instead of a name.
+		if phone := strings.TrimSuffix(jid, "@s.whatsapp.net"); phone != "" && phone != jid {
+			for _, key := range []string{jid, phone + "@c.us", phone} {
+				if _, taken := lidToName[key]; !taken {
+					lidToName[key] = name
+				}
+			}
+		}
 	}
 	contacts := make([]store.Contact, 0, len(byJID))
 	for _, c := range byJID {
@@ -604,10 +616,28 @@ func winReadContacts(ctx context.Context, db *sql.DB) ([]store.Contact, map[stri
 	return contacts, lidToName, rows.Err()
 }
 
+// winSender resolves sender_jid/sender_name from recovered attribution.
+//
+// When no sender could be recovered it defers to the shared sender() fallback,
+// which attributes a received message to the chat — the pre-existing behavior,
+// kept deliberately so a partial IndexedDB read degrades rather than blanks the
+// field. Sent messages keep the display name "me" even though sender_jid is now
+// the account's own JID rather than empty.
+func winSender(attr winMsgAttr, chatJID string, names map[string]string) (string, string) {
+	if attr.SenderJID == "" {
+		return sender(attr.FromMe, chatJID, "", "", "", "", "", "", names)
+	}
+	if attr.FromMe {
+		return attr.SenderJID, "me"
+	}
+	return attr.SenderJID, firstNonEmpty(resolvedName(attr.SenderJID, names), attr.SenderJID)
+}
+
 // winReadMessages reads messages from genericStorage.db and derives chat metadata.
-// directions maps a message rowId (== genericStorage.message.id) to fromMe; it is
-// used to set sent/received direction, which the Windows SQLite cache omits.
-func winReadMessages(ctx context.Context, db *sql.DB, lidToName map[string]string, directions map[int64]bool) ([]store.Message, []store.Chat, error) {
+// attrs maps a message rowId (== genericStorage.message.id) to the attribution
+// recovered from the IndexedDB — direction, sender and stanza id — none of which
+// the Windows SQLite cache stores.
+func winReadMessages(ctx context.Context, db *sql.DB, lidToName map[string]string, attrs map[int64]winMsgAttr) ([]store.Message, []store.Chat, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT rowid, coalesce(id,''), coalesce(chatId,''), coalesce(timestamp,'0'), coalesce(text,'')
 		FROM message
@@ -646,12 +676,13 @@ func winReadMessages(ctx context.Context, db *sql.DB, lidToName map[string]strin
 			MessageType: "text",
 		}
 		// The message id column equals the IndexedDB rowId; use it to recover
-		// sent/received direction that genericStorage.db does not store.
-		if len(directions) > 0 {
+		// the direction, sender and stanza id that genericStorage.db does not store.
+		if len(attrs) > 0 {
 			if rid, perr := strconv.ParseInt(msgID, 10, 64); perr == nil {
-				if fromMe, found := directions[rid]; found {
-					m.FromMe = fromMe
-					m.SenderJID, m.SenderName = sender(fromMe, chatID, "", "", "", "", "", "", lidToName)
+				if attr, found := attrs[rid]; found {
+					m.FromMe = attr.FromMe
+					m.StanzaID = attr.StanzaID
+					m.SenderJID, m.SenderName = winSender(attr, chatID, lidToName)
 				}
 			}
 		}

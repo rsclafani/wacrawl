@@ -499,8 +499,8 @@ func (q *Queries) InsertGroup(ctx context.Context, arg InsertGroupParams) error 
 }
 
 const insertMessage = `-- name: InsertMessage :exec
-insert into messages(source_pk, chat_jid, chat_name, msg_id, sender_jid, sender_name, ts, from_me, text, raw_type, message_type, media_type, media_title, media_path, media_url, media_size, starred)
-values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+insert into messages(source_pk, chat_jid, chat_name, msg_id, stanza_id, sender_jid, sender_name, ts, from_me, text, raw_type, message_type, media_type, media_title, media_path, media_url, media_size, starred)
+values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
 `
 
 type InsertMessageParams struct {
@@ -508,6 +508,7 @@ type InsertMessageParams struct {
 	ChatJid     string
 	ChatName    sql.NullString
 	MsgID       string
+	StanzaID    sql.NullString
 	SenderJid   sql.NullString
 	SenderName  sql.NullString
 	Ts          int64
@@ -529,6 +530,7 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) er
 		arg.ChatJid,
 		arg.ChatName,
 		arg.MsgID,
+		arg.StanzaID,
 		arg.SenderJid,
 		arg.SenderName,
 		arg.Ts,
