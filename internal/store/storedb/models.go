@@ -55,6 +55,7 @@ type Message struct {
 	ChatJid     string
 	ChatName    sql.NullString
 	MsgID       string
+	StanzaID    sql.NullString
 	SenderJid   sql.NullString
 	SenderName  sql.NullString
 	Ts          int64

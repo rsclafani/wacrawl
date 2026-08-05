@@ -2,16 +2,22 @@
 
 package whatsappdb
 
-// Recover per-message sent/received direction on Windows.
+// Recover per-message attribution on Windows: direction, sender, and stanza id.
 //
 // The Windows WhatsApp app is a WebView2 shell around web.whatsapp.com. Its
-// native SQLite cache (genericStorage.db) drops the direction bit, but the
-// WebView2 IndexedDB keeps the full web-client message model. Each message
-// record's value is a plaintext V8 structured-clone object (only the message
-// *body* inside msgRowOpaqueData is AES-encrypted; we don't need it) that
-// carries both the WhatsApp key id ("<fromMe>_<chatJid>_<stanzaId>") and the
-// local "rowId". That rowId equals genericStorage.message.id, so we build a
-// rowId -> fromMe map here and join it onto the SQLite rows in winReadMessages.
+// native SQLite cache (genericStorage.db) drops the direction bit and the
+// sender, but the WebView2 IndexedDB keeps the full web-client message model.
+// Each message record's value is a plaintext V8 structured-clone object (only
+// the message *body* inside msgRowOpaqueData is AES-encrypted; we don't need
+// it) that carries the WhatsApp key id, the local "rowId", and a "from" JID.
+// That rowId equals genericStorage.message.id, so we build a rowId -> winMsgAttr
+// map here and join it onto the SQLite rows in winReadMessages.
+//
+// The key id is "<fromMe>_<chatJid>_<stanzaId>" and, on group messages, carries
+// a fourth "_<participantJid>" segment naming the member who actually spoke.
+// Without it every received group message is attributed to the group rather
+// than to the speaker, and that attribution cannot be re-derived once the
+// message is gone.
 //
 // The store is a Chromium LevelDB (custom "idb_cmp1" comparator), so we read
 // the raw .ldb tables and .log journals via goleveldb's table/journal readers
@@ -39,40 +45,53 @@ var winIndexedDBRel = filepath.Join(
 	"https_web.whatsapp.com_0.indexeddb.leveldb",
 )
 
-// loadWinDirectionMap returns rowId -> fromMe extracted from the WhatsApp Web
+// winMsgAttr is the attribution recovered for one message from the IndexedDB.
+type winMsgAttr struct {
+	FromMe bool
+	// SenderJID is the JID of whoever sent the message: the group member for
+	// group messages, the account itself for sent messages, the counterparty
+	// for received direct messages. Empty when none could be recovered, in
+	// which case callers keep their previous behaviour.
+	SenderJID string
+	// StanzaID is the WhatsApp stanza id — the message identity that, unlike
+	// rowId, is assigned by the sending client rather than by the local cache.
+	StanzaID string
+}
+
+// loadWinAttrMap returns rowId -> attribution extracted from the WhatsApp Web
 // IndexedDB. It is best-effort: if the store is absent or unreadable it returns
 // an empty map and a nil error, so a missing IndexedDB never fails the import.
-func loadWinDirectionMap(ctx context.Context, localStatePath string) map[int64]bool {
-	dir := map[int64]bool{}
+func loadWinAttrMap(ctx context.Context, localStatePath string) map[int64]winMsgAttr {
+	attrs := map[int64]winMsgAttr{}
 	if localStatePath == "" {
-		return dir
+		return attrs
 	}
 	ldbDir := filepath.Join(filepath.Dir(localStatePath), winIndexedDBRel)
 	entries, err := os.ReadDir(ldbDir)
 	if err != nil {
-		return dir
+		return attrs
 	}
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return dir
+			return attrs
 		}
 		name := e.Name()
 		full := filepath.Join(ldbDir, name)
 		switch {
 		case strings.HasSuffix(name, ".ldb"):
-			_ = readLDBDirections(full, dir)
+			_ = readLDBAttrs(full, attrs)
 		case strings.HasSuffix(name, ".log"):
-			_ = readLogDirections(full, dir)
+			_ = readLogAttrs(full, attrs)
 		}
 	}
-	return dir
+	return attrs
 }
 
-// readLDBDirections reads one SSTable (.ldb) and folds message directions into dir.
-func readLDBDirections(path string, dir map[int64]bool) error {
+// readLDBAttrs reads one SSTable (.ldb) and folds message attribution into attrs.
+func readLDBAttrs(path string, attrs map[int64]winMsgAttr) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -96,13 +115,13 @@ func readLDBDirections(path string, dir map[int64]bool) error {
 		if len(ikey) < 8 {
 			continue
 		}
-		foldDirection(ikey[:len(ikey)-8], iter.Value(), dir)
+		foldAttr(ikey[:len(ikey)-8], iter.Value(), attrs)
 	}
 	return iter.Error()
 }
 
-// readLogDirections reads one write-ahead journal (.log) and folds directions in.
-func readLogDirections(path string, dir map[int64]bool) error {
+// readLogAttrs reads one write-ahead journal (.log) and folds attribution in.
+func readLogAttrs(path string, attrs map[int64]winMsgAttr) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -120,7 +139,7 @@ func readLogDirections(path string, dir map[int64]bool) error {
 			continue
 		}
 		forEachBatchEntry(data, func(key, val []byte) {
-			foldDirection(key, val, dir)
+			foldAttr(key, val, attrs)
 		})
 	}
 	return nil
@@ -163,19 +182,97 @@ func getLenPrefixed(b []byte) ([]byte, int) {
 	return b[adv : adv+int(n)], adv + int(n)
 }
 
-// foldDirection parses an IndexedDB record: if it is an object-store data record
-// (index_id == 1) whose value is a WhatsApp message (id "<true|false>_...") with
-// a rowId, it records rowId -> fromMe.
-func foldDirection(key, val []byte, dir map[int64]bool) {
+// foldAttr parses an IndexedDB record: if it is an object-store data record
+// (index_id == 1) whose value is a WhatsApp message (id "<true|false>_...")
+// with a rowId, it records rowId -> attribution.
+func foldAttr(key, val []byte, attrs map[int64]winMsgAttr) {
 	idxID, ok := idbObjectStoreDataKey(key)
 	if !ok || idxID != 1 {
 		return
 	}
-	id, rowID, ok := v8MessageIDAndRow(val)
+	msg, ok := v8MessageFields(val)
 	if !ok {
 		return
 	}
-	dir[rowID] = strings.HasPrefix(id, "true_")
+	id, ok := parseWAKeyID(msg.ID)
+	if !ok {
+		return
+	}
+	attrs[msg.RowID] = winMsgAttr{
+		FromMe:    id.FromMe,
+		SenderJID: id.speaker(msg.From),
+		StanzaID:  id.StanzaID,
+	}
+}
+
+// waKeyID is a parsed WhatsApp message key id:
+// "<fromMe>_<chatJid>_<stanzaId>" with an optional 4th "_<participantJid>".
+type waKeyID struct {
+	FromMe      bool
+	ChatJID     string
+	StanzaID    string
+	Participant string // "" unless a 4th segment is present and is a JID
+}
+
+// parseWAKeyID splits a WhatsApp key id. It reports false for anything that is
+// not a message key id. The 4th segment is only accepted when it is a JID:
+// some non-group records carry a literal marker such as "out" there instead,
+// and writing that into sender_jid would be worse than recovering nothing.
+func parseWAKeyID(id string) (waKeyID, bool) {
+	parts := strings.Split(id, "_")
+	if len(parts) < 3 || (parts[0] != "true" && parts[0] != "false") {
+		return waKeyID{}, false
+	}
+	key := waKeyID{
+		FromMe:   parts[0] == "true",
+		ChatJID:  parts[1],
+		StanzaID: parts[2],
+	}
+	if len(parts) >= 4 && isJID(parts[3]) {
+		key.Participant = parts[3]
+	}
+	return key, true
+}
+
+// speaker resolves who sent the message, given the record's "from" JID.
+//
+// On a group message the speaker is only in the 4th key-id segment: "from" is
+// the group itself on received group messages, which is exactly the
+// misattribution this exists to fix. Everywhere else "from" is the sender —
+// the account itself on sent messages, the counterparty on received ones — so
+// it is used whenever it is a JID other than the chat's own. Returns "" when
+// nothing could be recovered, leaving the caller's fallback in charge.
+func (k waKeyID) speaker(from string) string {
+	if strings.HasSuffix(k.ChatJID, "@g.us") && k.Participant != "" {
+		return k.Participant
+	}
+	if isJID(from) && from != k.ChatJID {
+		return from
+	}
+	return ""
+}
+
+// isJID reports whether s is shaped like a WhatsApp JID ("<user>@<server>",
+// e.g. "<digits>@lid", "<digits>@c.us", "<digits>-<digits>@g.us"). The user
+// part is numeric with optional "-" (group ids), ":" (device suffixes) and
+// "."; the server part is lowercase letters and dots. Anything else — notably
+// the literal "out" marker — is rejected so it never reaches sender_jid.
+func isJID(s string) bool {
+	user, server, found := strings.Cut(s, "@")
+	if !found || user == "" || server == "" {
+		return false
+	}
+	for _, r := range server {
+		if (r < 'a' || r > 'z') && r != '.' {
+			return false
+		}
+	}
+	for _, r := range user {
+		if (r < '0' || r > '9') && r != '-' && r != ':' && r != '.' {
+			return false
+		}
+	}
+	return true
 }
 
 // idbObjectStoreDataKey parses a Chromium IndexedDB KeyPrefix and reports the

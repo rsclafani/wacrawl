@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	schemaVersion     = 1
+	schemaVersion     = 2            // bumped when stanza_id was added to messages
 	maxJSONUnixSecond = 253402300799 // 9999-12-31T23:59:59Z, the largest time.Time JSON can marshal.
 
-	messageSelectColumns = `source_pk, chat_jid, chat_name, msg_id, sender_jid, sender_name, ts, from_me, text, raw_type, message_type, media_type, media_title, media_path, media_url, media_size, starred, '' as snippet`
-	messageScanColumns   = `source_pk, chat_jid, chat_name, msg_id, sender_jid, sender_name, ts, from_me, text, raw_type, message_type, media_type, media_title, media_path, media_url, media_size, starred, snippet`
+	messageSelectColumns = `source_pk, chat_jid, chat_name, msg_id, stanza_id, sender_jid, sender_name, ts, from_me, text, raw_type, message_type, media_type, media_title, media_path, media_url, media_size, starred, '' as snippet`
+	messageScanColumns   = `source_pk, chat_jid, chat_name, msg_id, stanza_id, sender_jid, sender_name, ts, from_me, text, raw_type, message_type, media_type, media_title, media_path, media_url, media_size, starred, snippet`
 )
 
 type Store struct {
@@ -113,6 +113,7 @@ type Message struct {
 	ChatJID     string    `json:"chat_jid"`
 	ChatName    string    `json:"chat_name,omitempty"`
 	MessageID   string    `json:"message_id"`
+	StanzaID    string    `json:"stanza_id,omitempty"`
 	SenderJID   string    `json:"sender_jid,omitempty"`
 	SenderName  string    `json:"sender_name,omitempty"`
 	Timestamp   time.Time `json:"timestamp"`
@@ -189,14 +190,57 @@ func (s *Store) Path() string {
 	return s.path
 }
 
+// addedColumns are columns introduced after the initial schema. schemaSQL uses
+// `create table if not exists`, which is a no-op once a table exists, so a
+// database created by an older build never gains them from schemaSQL alone and
+// needs an explicit additive migration.
+var addedColumns = []struct{ table, column, ddl string }{
+	{"messages", "stanza_id", "alter table messages add column stanza_id text"},
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("migrate schema: %w", err)
+	}
+	if err := s.addMissingColumns(ctx); err != nil {
+		return err
 	}
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("pragma user_version = %d", schemaVersion)); err != nil {
 		return fmt.Errorf("set schema version: %w", err)
 	}
 	return nil
+}
+
+// addMissingColumns applies the additive column migrations. It only ever issues
+// `alter table ... add column`: nothing is dropped, renamed, rewritten or
+// copied, so an interrupted run cannot lose rows and a repeat run is a no-op.
+func (s *Store) addMissingColumns(ctx context.Context) error {
+	for _, c := range addedColumns {
+		has, err := s.hasColumn(ctx, c.table, c.column)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, c.ddl); err != nil {
+			return fmt.Errorf("add column %s.%s: %w", c.table, c.column, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) hasColumn(ctx context.Context, table, column string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "select 1 from pragma_table_info(?) where name = ?", table, column)
+	if err != nil {
+		return false, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	found := rows.Next()
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	return found, nil
 }
 
 func (s *Store) ReplaceAll(ctx context.Context, stats ImportStats, contacts []Contact, chats []Chat, groups []Group, participants []GroupParticipant, messages []Message) error {
@@ -283,6 +327,7 @@ func (s *Store) ReplaceAll(ctx context.Context, stats ImportStats, contacts []Co
 			ChatJid:     m.ChatJID,
 			ChatName:    nullString(m.ChatName),
 			MsgID:       m.MessageID,
+			StanzaID:    nullString(m.StanzaID),
 			SenderJid:   nullString(m.SenderJID),
 			SenderName:  nullString(m.SenderName),
 			Ts:          unix(m.Timestamp),
@@ -467,7 +512,7 @@ func (s *Store) Search(ctx context.Context, filter MessageFilter) ([]Message, er
 	if err != nil {
 		return nil, err
 	}
-	query := `select m.source_pk, m.chat_jid, m.chat_name, m.msg_id, m.sender_jid, m.sender_name, m.ts, m.from_me, m.text, m.raw_type, m.message_type, m.media_type, m.media_title, m.media_path, m.media_url, m.media_size, m.starred, snippet(messages_fts, 0, '[', ']', '...', 12) from messages_fts f join messages m on m.rowid=f.rowid where messages_fts match ?`
+	query := `select m.source_pk, m.chat_jid, m.chat_name, m.msg_id, m.stanza_id, m.sender_jid, m.sender_name, m.ts, m.from_me, m.text, m.raw_type, m.message_type, m.media_type, m.media_title, m.media_path, m.media_url, m.media_size, m.starred, snippet(messages_fts, 0, '[', ']', '...', 12) from messages_fts f join messages m on m.rowid=f.rowid where messages_fts match ?`
 	args := []any{ftsQuery}
 	query, args = applyMessageFilters(query, args, filter, true)
 	query += " order by bm25(messages_fts) limit ?"
@@ -517,9 +562,12 @@ func scanMessages(ctx context.Context, db *sql.DB, query string, args ...any) ([
 		var m Message
 		var ts int64
 		var fromMe, starred int
-		if err := rows.Scan(&m.SourcePK, &m.ChatJID, &m.ChatName, &m.MessageID, &m.SenderJID, &m.SenderName, &ts, &fromMe, &m.Text, &m.RawType, &m.MessageType, &m.MediaType, &m.MediaTitle, &m.MediaPath, &m.MediaURL, &m.MediaSize, &starred, &m.Snippet); err != nil {
+		// stanza_id is nullable: rows written before the column existed hold NULL.
+		var stanzaID sql.NullString
+		if err := rows.Scan(&m.SourcePK, &m.ChatJID, &m.ChatName, &m.MessageID, &stanzaID, &m.SenderJID, &m.SenderName, &ts, &fromMe, &m.Text, &m.RawType, &m.MessageType, &m.MediaType, &m.MediaTitle, &m.MediaPath, &m.MediaURL, &m.MediaSize, &starred, &m.Snippet); err != nil {
 			return nil, err
 		}
+		m.StanzaID = stanzaID.String
 		m.Timestamp = fromUnix(ts)
 		m.FromMe = fromMe != 0
 		m.Starred = starred != 0

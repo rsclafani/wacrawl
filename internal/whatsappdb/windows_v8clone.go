@@ -2,11 +2,18 @@
 
 package whatsappdb
 
-// Minimal V8 ValueSerializer (structured-clone) reader. It extracts just the two
-// fields we need from a WhatsApp message record — "id" and "rowId" — which are
-// the first scalar properties of the object, so we walk scalars only and stop as
-// soon as both are found. The encrypted body (msgRowOpaqueData, deeper in the
-// object) is never touched.
+// Minimal V8 ValueSerializer (structured-clone) reader. It extracts the three
+// fields we need from a WhatsApp message record — "id", "rowId" and "from" —
+// which are among the leading scalar properties of the object, so we walk
+// scalars only and stop at the first composite value. The encrypted body
+// (msgRowOpaqueData, deeper in the object) is never touched.
+//
+// Property order in a WhatsApp message record is id, internalId, rowId, type,
+// [subtype], t, from, to, … and "to" is the first composite (a serialized Wid
+// object), so the scalar walk reaches "from" but stops immediately after it.
+// That is enough: "from" is the sending JID on every message except a received
+// group message, where it is the group itself and the speaker instead comes
+// from the key id's 4th segment.
 
 import (
 	"encoding/binary"
@@ -123,10 +130,17 @@ func (c *v8cur) readScalar() (kind int, sval string, ival int64, ok bool) {
 	}
 }
 
-// v8MessageIDAndRow extracts the WhatsApp message id ("<true|false>_<chat>_<stanza>")
-// and rowId from a Blink-wrapped V8 value. ok is true only for a well-formed
-// message record.
-func v8MessageIDAndRow(val []byte) (id string, rowID int64, ok bool) {
+// v8Message holds the scalar fields recovered from one WhatsApp message record.
+type v8Message struct {
+	ID    string // "<true|false>_<chatJid>_<stanzaId>[_<participantJid>]"
+	RowID int64  // equals genericStorage.message.id
+	From  string // sending JID; the group JID on received group messages, "" if unread
+}
+
+// v8MessageFields extracts the message id, rowId and from JID from a
+// Blink-wrapped V8 value. ok is true only for a well-formed message record;
+// From is best-effort and may be empty.
+func v8MessageFields(val []byte) (msg v8Message, ok bool) {
 	// Locate the V8 payload: 0xFF <version 0x0e..0x16> 0x6f ('o' object).
 	start := -1
 	for i := 0; i+2 < len(val); i++ {
@@ -136,17 +150,17 @@ func v8MessageIDAndRow(val []byte) (id string, rowID int64, ok bool) {
 		}
 	}
 	if start < 0 {
-		return "", 0, false
+		return v8Message{}, false
 	}
 	c := &v8cur{b: val, i: start + 1} // skip 0xFF
 	if _, ok := c.uvarint(); !ok {    // version
-		return "", 0, false
+		return v8Message{}, false
 	}
 	if tag, ok := c.u8(); !ok || tag != 0x6f { // 'o' BeginJSObject
-		return "", 0, false
+		return v8Message{}, false
 	}
 
-	var haveID, haveRow bool
+	var haveID, haveRow, haveFrom bool
 	for {
 		c.skipPad()
 		if c.i >= len(c.b) || c.b[c.i] == 0x7b { // '{' EndJSObject
@@ -163,19 +177,27 @@ func v8MessageIDAndRow(val []byte) (id string, rowID int64, ok bool) {
 		switch key {
 		case "id":
 			if vKind == v8Str {
-				id = sval
+				msg.ID = sval
 				haveID = true
 			}
 		case "rowId":
 			if vKind == v8Int {
-				rowID = ival
+				msg.RowID = ival
 				haveRow = true
 			}
+		case "from":
+			if vKind == v8Str {
+				msg.From = sval
+				haveFrom = true
+			}
 		}
-		if haveID && haveRow {
+		if haveID && haveRow && haveFrom {
 			break
 		}
 	}
-	ok = haveID && haveRow && (strings.HasPrefix(id, "true_") || strings.HasPrefix(id, "false_"))
-	return id, rowID, ok
+	ok = haveID && haveRow && (strings.HasPrefix(msg.ID, "true_") || strings.HasPrefix(msg.ID, "false_"))
+	if !ok {
+		return v8Message{}, false
+	}
+	return msg, true
 }
